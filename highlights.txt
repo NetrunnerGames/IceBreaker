@@ -1,2 +1,4 @@
-- Instant startup hook initialization (removed 20s+ synchronous network delay)
-- Hardened heuristic scanner & cooperative shutdown stability
+- Fixed ProcessPendingLicenseUpdates signature and instant hot-reload library refresh (no Steam restart required)
+- Fixed package 0 unlocked app & depot injection so games download full depots instead of only redistributables
+- Added YldLoadDepotManifest hook for automatic manifest caching and signature verification on cached RVAs
+- Special Credits: KingDeaththa4th (https://github.com/KingDeaththa4th)
