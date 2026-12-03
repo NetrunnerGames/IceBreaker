@@ -20,9 +20,11 @@ set(ICEBREAKER_SOURCES
     src/Core/Scanner.cpp
     src/Core/HookManager.cpp
     src/Core/PatchEngine.cpp
+    src/Core/Zip.cpp
     src/Proxy/VersionProxy.cpp
     src/Steam/AppManager.cpp
     src/Steam/LuaLoader.cpp
+    src/Steam/ManifestCache.cpp
     src/Steam/Interfaces.cpp
     src/IPC/IpcServer.cpp
 )

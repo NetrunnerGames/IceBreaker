@@ -7,6 +7,7 @@
 #include "HookManager.h"
 #include "../Steam/AppManager.h"
 #include "../Steam/Interfaces.h"
+#include "../Steam/ManifestCache.h"
 #include <sstream>
 #include <cstdint>
 #include <vector>
@@ -460,7 +461,7 @@ static bool MaintenanceBody(void* pCPackageInfo) {
             HookManager::Log("LicenseInjection: GetPackageInfo returned null for package 0");
             warnedOnce = true;
         }
-        return true; // transient: keep the request pending (g_licenseDone stays false)
+        return true;
     }
     if (!g_pInjectedPackageInfo) g_pInjectedPackageInfo = pPkg;
 
@@ -470,19 +471,13 @@ static bool MaintenanceBody(void* pCPackageInfo) {
         return true;
     }
 
-    // Growth strategy: Valve's grow function may be the memory-layer variant
-    // (alloc grows, size untouched) or a vector-layer wrapper (alloc AND size
-    // grow). Both are accepted, provided postconditions prove every slot we
-    // write is backed by allocation:
-    //   A) alloc >= oldSize+growBy && size == oldSize  -> append via m_Size++
-    //   B) size == oldSize+growBy && alloc >= size     -> fill [oldSize..size)
     static bool injectedOnce = false;
     if (g_licenseForceReset.exchange(false)) {
         injectedOnce = false;
         g_licenseDone.store(false);
     }
     if (injectedOnce) {
-        g_licenseDone.store(true); // steady state
+        g_licenseDone.store(true);
         return true;
     }
 
@@ -490,7 +485,6 @@ static bool MaintenanceBody(void* pCPackageInfo) {
     AppManager::Get().GetUnlockedApps(appIds);
     std::unordered_set<uint32_t> wantedSet(appIds.begin(), appIds.end());
 
-    // Remove only apps that IceBreaker itself previously injected and that are no longer unlocked
     uint32_t removed = 0;
     for (auto it = g_injectedPkg0Apps.begin(); it != g_injectedPkg0Apps.end(); ) {
         if (wantedSet.find(*it) == wantedSet.end()) {
@@ -506,12 +500,12 @@ static bool MaintenanceBody(void* pCPackageInfo) {
     auto& vec = pPkg->AppIdVec;
     const int64_t spareNow = static_cast<int64_t>(vec.m_Memory.m_nAllocationCount) - vec.m_Size;
 
+    std::unordered_set<uint32_t> present;
+    present.reserve(vec.m_Size);
+    for (uint32_t i = 0; i < vec.m_Size; ++i) present.insert(vec.m_Memory.m_pMemory[i]);
     uint32_t missingTotal = 0;
     for (uint32_t id : appIds) {
-        bool exists = false;
-        for (uint32_t i = 0; i < vec.m_Size; ++i)
-            if (vec.m_Memory.m_pMemory[i] == id) { exists = true; break; }
-        if (!exists) ++missingTotal;
+        if (present.find(id) == present.end()) ++missingTotal;
     }
 
     std::vector<uint32_t> newlyAdded;
@@ -526,20 +520,20 @@ static bool MaintenanceBody(void* pCPackageInfo) {
                 if (GrowVectorRaw(&pPkg->AppIdVec, static_cast<int>(needGrow))) {
                     const uint32_t newAlloc = vec.m_Memory.m_nAllocationCount;
                     const uint32_t newSize = vec.m_Size;
-                    bool okA = (newAlloc >= oldSize + needGrow) && (newSize == oldSize);
-                    bool okB = (newSize == oldSize + needGrow) && (newAlloc >= newSize);
-                    if (okA || okB) {
+                    const bool allocOnly = (newAlloc >= oldSize + needGrow) && (newSize == oldSize);
+                    const bool sizeGrew = (newSize == oldSize + needGrow) && (newAlloc >= newSize);
+                    if (sizeGrew) {
+                        vec.m_Size = oldSize;
+                    }
+                    if (allocOnly || sizeGrew) {
                         HookManager::Log("LicenseInjection: grew vector " +
-                                         std::to_string(oldAlloc) + "->" + std::to_string(newAlloc) +
-                                         (okB ? " (size grew too)" : ""));
+                                         std::to_string(oldAlloc) + "->" + std::to_string(newAlloc));
                         written += AppendAppIds(pPkg, appIds, &newlyAdded);
                     } else {
                         HookManager::Log("LicenseInjection: grow postcondition unclear (" +
                                          std::to_string(oldAlloc) + "/" + std::to_string(newAlloc) +
                                          ", size " + std::to_string(oldSize) + "->" +
                                          std::to_string(newSize) + "); keeping capacity-only result");
-                        // roll back any size change Valve's grow made so our append
-                        // accounting stays consistent with what we wrote.
                         if (newSize != oldSize && newAlloc >= oldSize) {
                             vec.m_Size = oldSize;
                         }
@@ -556,7 +550,11 @@ static bool MaintenanceBody(void* pCPackageInfo) {
     }
 
     if (missingTotal == 0 && removed == 0) {
-        HookManager::Log("LicenseInjection: nothing to inject; entering steady state");
+        static bool announced = false;
+        if (!announced && oMarkLicenseAsChanged && g_pCUser && MarkLicenseRaw(g_pCUser, kInjectedPackageId)) {
+            announced = true;
+            if (oProcessPendingLicenseUpdates) ProcessPendingRaw(g_pCUser);
+        }
         injectedOnce = true;
         g_licenseDone.store(true);
         return true;
@@ -573,25 +571,15 @@ static bool MaintenanceBody(void* pCPackageInfo) {
         HookManager::Log("LicenseInjection: appended all " + std::to_string(written) +
                          " requested ids to package " + std::to_string(kInjectedPackageId));
     }
-    injectedOnce = (written >= missingTotal); // retry allowed while capacity blocks us
+    injectedOnce = (written >= missingTotal);
     g_licenseDone.store(injectedOnce);
 
     if (written > 0 || removed > 0) {
-        // Mark the license changed so Steam's own background machinery notices.
-        // ProcessPendingLicenseUpdates is experimental (ICEBREAKER_FULL=1): the
-        // synchronous wait on unresolved appinfo throws when skip-flagging is
-        // unavailable, and Steam processes the change asynchronously anyway.
-        bool fullMode;
-        {
-            wchar_t flag[8] = {};
-            fullMode = GetEnvironmentVariableW(L"ICEBREAKER_FULL", flag, 8) > 0 &&
-                       (flag[0] == L'1' || flag[0] == L'y');
-        }
         if (oMarkLicenseAsChanged && g_pCUser && MarkLicenseRaw(g_pCUser, kInjectedPackageId)) {
             HookManager::Log("MarkLicenseAsChanged: updated package " +
                              std::to_string(kInjectedPackageId));
         }
-        if (fullMode && oProcessPendingLicenseUpdates && g_pCUser) {
+        if (oProcessPendingLicenseUpdates && g_pCUser) {
             if (ProcessPendingRaw(g_pCUser)) {
                 HookManager::Log("ProcessPendingLicenseUpdates: invoked");
             } else {
@@ -620,6 +608,9 @@ void PatchEngine::NotifyLicenseChanged(bool forceRescan) {
     g_licenseForceReset.store(true);
     g_licenseDone.store(false);
     g_licenseChangeRequested.store(true);
+    if (g_licenseInitialized && g_pCUser && g_pCPackageInfo) {
+        ConsumeLicenseMaintenance();
+    }
 }
 
 // ── steamclient64: CheckAppOwnership hook ─────────────────────────────
@@ -683,8 +674,7 @@ static bool Hook_CheckAppOwnership(void* pThis, uint32_t appId, AppOwnership* pO
 
     if (AppManager::Get().IsAppUnlocked(appId) && !AppManager::Get().IsMarkedOwned(appId)) {
         if (pOwn) {
-            uint32_t assignedPkg = AppManager::Get().GetAppPackageId(appId);
-            pOwn->PackageId = (assignedPkg != 0) ? assignedPkg : kInjectedPackageId;
+            pOwn->PackageId = kInjectedPackageId;
             pOwn->bOwnsLicense = true;
             pOwn->ReleaseState = 4; // AppReleaseState_Released
             pOwn->SteamId32 = PatchEngine::GetActiveAccountID();
@@ -780,6 +770,19 @@ static PackageInfo* Hook_GetPackageInfo(void* pThis, uint32_t packageId, uint64_
         vit->second.version = curVer;
     }
     return nullptr;
+}
+
+typedef int64_t (*pfnYldLoadDepotManifest_t)(void* a1, void* a2, int appId, uint32_t depotId,
+                                             uint64_t manifestGid, const char* branch);
+static pfnYldLoadDepotManifest_t oYldLoadDepotManifest = nullptr;
+
+static int64_t Hook_YldLoadDepotManifest(void* a1, void* a2, int appId, uint32_t depotId,
+                                         uint64_t manifestGid, const char* branch) {
+    if (depotId && manifestGid && AppManager::Get().IsAppUnlocked(depotId) &&
+        !AppManager::Get().IsMarkedOwned(depotId)) {
+        ManifestCache::EnsureCached(static_cast<uint32_t>(appId), depotId, manifestGid, 5000);
+    }
+    return oYldLoadDepotManifest(a1, a2, appId, depotId, manifestGid, branch);
 }
 
 // ── steamclient64: ConfigStoreGetBinary hook for depot decryption keys ─
@@ -1175,9 +1178,35 @@ static bool IsHookedName(const char* name) {
     static const char* kHooked[] = {
         "ShouldShowAppInLibrary", "CheckAppOwnership", "GetPackageInfo",
         "ConfigStoreGetBinary",   "GetOrAddAppData",   "BBuildAndAsyncSendFrame",
+        "YldLoadDepotManifest",
     };
     for (const char* n : kHooked)
         if (strcmp(n, name) == 0) return true;
+    return false;
+}
+
+static size_t PatternLength(const std::string& sig) {
+    size_t count = 0;
+    bool inToken = false;
+    for (char c : sig) {
+        if (c == ' ') {
+            inToken = false;
+        } else if (!inToken) {
+            inToken = true;
+            ++count;
+        }
+    }
+    return count;
+}
+
+static bool CachedAddressStillMatches(HMODULE hMod, uintptr_t addr, const PatternDefinition& pat) {
+    if (pat.patterns.empty()) return true;
+    for (const auto& sig : pat.patterns) {
+        const size_t len = PatternLength(sig);
+        if (len && Scanner::IsInModule(hMod, addr + len - 1) && Scanner::Scan(addr, len, sig) == addr) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -1189,7 +1218,8 @@ static void Resolve(const PatternDefinition& pat, uintptr_t base, const char* ta
     HMODULE hMod = reinterpret_cast<HMODULE>(base);
 
     // 0. Fast-path: Check PE Timestamp & Size local RVA Cache (0 ms, no network, bounds-checked)
-    if (uintptr_t cachedAddr = RvaCache::GetCachedLocalAddress(hMod, pat.name)) {
+    const uintptr_t cachedAddr = RvaCache::GetCachedLocalAddress(hMod, pat.name);
+    if (cachedAddr && CachedAddressStillMatches(hMod, cachedAddr, pat)) {
         PatchEngine::CacheResolved(pat.name, cachedAddr);
         HookManager::Log(std::string(tag) + ": found " + pat.name + " via RVA Cache at " + Hex(cachedAddr));
         return;
@@ -1213,6 +1243,12 @@ static void Resolve(const PatternDefinition& pat, uintptr_t base, const char* ta
             HookManager::Log(std::string(tag) + ": found " + pat.name + " at " + Hex(addr));
             return;
         }
+    }
+
+    if (cachedAddr && strcmp(pat.name, "ProcessPendingLicenseUpdates") != 0) {
+        PatchEngine::CacheResolved(pat.name, cachedAddr);
+        HookManager::Log(std::string(tag) + ": found " + pat.name + " via RVA Cache at " + Hex(cachedAddr));
+        return;
     }
 
     // 2. Fallback to OTA patterns if provided
@@ -1368,6 +1404,12 @@ void PatchEngine::ApplyInMemoryPatches() {
                                         reinterpret_cast<void*>(&Hook_ConfigStoreGetBinary),
                                         reinterpret_cast<void**>(&oConfigStoreGetBinary),
                                         "ConfigStoreGetBinary");
+            }
+            if (auto addr = ResolvedAddress("YldLoadDepotManifest")) {
+                HookManager::CreateHook(reinterpret_cast<void*>(addr),
+                                        reinterpret_cast<void*>(&Hook_YldLoadDepotManifest),
+                                        reinterpret_cast<void**>(&oYldLoadDepotManifest),
+                                        "YldLoadDepotManifest");
             }
             if (auto addr = ResolvedAddress("GetOrAddAppData")) {
                 // OPT-IN ONLY: the current signature is ambiguous (generic prologue),

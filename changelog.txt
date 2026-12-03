@@ -1,3 +1,5 @@
-[+] Removed synchronous startup network fetch to eliminate 20s+ hook initialization delay
-[+] Hardened heuristic scanner with VirtualQuery bounds checks and PE section validation
-[+] Added cooperative thread shutdown and exit guards to prevent unload race conditions
+[+] Fixed ProcessPendingLicenseUpdates signature for current Steam builds (old one resolved 2 bytes into the function)
+[+] License changes are applied immediately on hot reload and RETRY_APP, no Steam restart needed
+[+] Unlocked apps and depots are injected into package 0 again, fixes games downloading only redistributables / 0 B
+[+] Cached RVAs are re-checked against the current signatures before use
+[+] Added YldLoadDepotManifest hook: missing workshop and update manifests are fetched into depotcache before Steam loads them
