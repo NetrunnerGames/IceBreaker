@@ -94,8 +94,8 @@ inline const std::vector<PatternDefinition> g_SteamClientPatterns = {
         "GetOrAddAppData",
         "steamclient64.dll",
         {
-            "48 83 EC 58 48 8B 05 ?? ?? ?? ?? 48 89 5C 24 68 48 89 6C 24 70",
-            "48 83 EC ?? 48 8B 05 ?? ?? ?? ?? 48 89 5C 24 ?? 48 89 6C 24 ??"
+            "89 54 24 ?? 48 83 EC ?? 48 8B 05 ?? ?? ?? ?? 48 89 6C 24 ?? 41",
+            "48 83 EC 58 48 8B 05 ?? ?? ?? ?? 48 89 5C 24 68 48 89 6C 24 70"
         },
         0
     },

@@ -188,11 +188,65 @@ typedef void* (*pfnCUtlMemoryGrow_t)(void* pVec, int grow_size);
 typedef int64_t (*pfnMarkLicenseAsChanged_t)(void* pCUser, uint32_t packageId, bool bChanged);
 typedef bool (*pfnProcessPendingLicenseUpdates_t)(void* pCUser);
 typedef PackageInfo* (__fastcall *pfnGetPackageInfo_t)(void* pThis, uint32_t packageId, uint64_t accessToken);
+typedef void (__fastcall *pfnRebuildLicenseMaps_t)(void* pCUser);
+typedef bool (__fastcall *pfnBCheckDepotOwnership_t)(void* pCUser, uint32_t depotId, uint32_t appId);
 
 static pfnCUtlMemoryGrow_t oCUtlMemoryGrow = nullptr;
 static pfnMarkLicenseAsChanged_t oMarkLicenseAsChanged = nullptr;
 static pfnProcessPendingLicenseUpdates_t oProcessPendingLicenseUpdates = nullptr;
 static pfnGetPackageInfo_t oGetPackageInfo = nullptr;
+static pfnRebuildLicenseMaps_t oRebuildLicenseMaps = nullptr;
+static pfnBCheckDepotOwnership_t oBCheckDepotOwnership = nullptr;
+static uint32_t g_offNeedMapRebuild = 0;
+
+static bool Hook_BCheckDepotOwnership(void* pCUser, uint32_t depotId, uint32_t appId) {
+    bool res = oBCheckDepotOwnership ? oBCheckDepotOwnership(pCUser, depotId, appId) : false;
+    if (!res && (AppManager::Get().IsAppUnlocked(depotId) ||
+                 (appId != 0 && AppManager::Get().IsAppUnlocked(appId)))) {
+        static std::mutex s_logMtx;
+        static std::unordered_set<uint32_t> s_loggedDepots;
+        bool shouldLog = false;
+        {
+            std::lock_guard<std::mutex> lk(s_logMtx);
+            shouldLog = s_loggedDepots.insert(depotId).second;
+        }
+        if (shouldLog) {
+            HookManager::Log("BCheckDepotOwnership: granted depot " + std::to_string(depotId) +
+                             " for app " + std::to_string(appId));
+        }
+        return true;
+    }
+    return res;
+}
+
+static bool ArmCUserMapRebuildRaw(void* pCUser) {
+    if (!pCUser || g_offNeedMapRebuild == 0) return false;
+    __try {
+        *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(pCUser) + g_offNeedMapRebuild) = 1;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool IsCUserMapRebuildArmedRaw(void* pCUser) {
+    if (!pCUser || g_offNeedMapRebuild == 0) return false;
+    __try {
+        return *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(pCUser) + g_offNeedMapRebuild) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool InvokeRebuildLicenseMapsRaw(void* pCUser) {
+    if (!pCUser || !oRebuildLicenseMaps) return false;
+    __try {
+        oRebuildLicenseMaps(pCUser);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 static void* g_pCPackageInfo = nullptr;
 static void* g_pCUser = nullptr;
@@ -325,12 +379,10 @@ void PatchEngine::SanitizeAllUnlockedDownloadStates() {
 // layout has drifted or the object looks wrong, refuse to write anything
 // (a bad write here corrupts pointer tables and crashes the client later,
 // historically as an execute-at-garbage AV during "Loading user data").
-static bool ValidatePackageInfo(const PackageInfo* pPkg) {
-    if (!pPkg) return false;
-    if (pPkg->Status > PackageStatus_Invalid) return false;
-    const auto& v = pPkg->AppIdVec;
+static bool ValidateUtlVector(const CUtlVector<uint32_t>& v) {
     if (v.m_Size > v.m_Memory.m_nAllocationCount) return false;
     if (v.m_Memory.m_nAllocationCount > 0x100000u) return false;
+    if (v.m_Size > 0 && !v.m_Memory.m_pMemory) return false;
     for (uint32_t i = 0; i < v.m_Size && i < 64; ++i) {
         uint32_t id = v.m_Memory.m_pMemory[i];
         if (id == 0 || id == 0xFFFFFFFFu) return false;
@@ -338,11 +390,16 @@ static bool ValidatePackageInfo(const PackageInfo* pPkg) {
     return true;
 }
 
-// Appends ids to the license vector only when spare capacity allows. Returns the
-// number of ids actually written.
-static uint32_t AppendAppIds(PackageInfo* pPkg, const std::vector<uint32_t>& wanted,
-                             std::vector<uint32_t>* newlyAdded = nullptr) {
-    auto& vec = pPkg->AppIdVec;
+static bool ValidatePackageInfo(const PackageInfo* pPkg) {
+    if (!pPkg) return false;
+    if (pPkg->Status > PackageStatus_Invalid) return false;
+    if (!ValidateUtlVector(pPkg->AppIdVec)) return false;
+    if (!ValidateUtlVector(pPkg->DepotIdVec)) return false;
+    return true;
+}
+
+static uint32_t AppendIdsToVector(CUtlVector<uint32_t>& vec, const std::vector<uint32_t>& wanted,
+                                  std::vector<uint32_t>* newlyAdded = nullptr) {
     uint32_t written = 0;
     for (uint32_t id : wanted) {
         bool exists = false;
@@ -405,6 +462,7 @@ static std::mutex g_virtualPkgMutex;
 static std::unordered_map<uint32_t, VirtualPkgEntry> g_virtualPackages;
 static std::deque<std::vector<uint32_t>> g_retiredPkgStorage;
 static std::unordered_set<uint32_t> g_injectedPkg0Apps;
+static std::unordered_set<uint32_t> g_injectedPkg0Depots;
 
 // ── single-owner license maintenance ─────────────────────────────────
 // ALL package-state mutation happens here, always on the thread that invoked
@@ -437,12 +495,21 @@ static void ConsumeLicenseMaintenance() {
     gaveUp = false;
     g_maintenanceAttempts.fetch_add(1);
 
+    // ProcessPendingLicenseUpdates skips rebuilding CUser's app/depot->license RB-tree
+    // when vecPendingLicenses is empty unless CUser's dirty-map byte is armed.
+    ArmCUserMapRebuildRaw(g_pCUser);
+
     if (!MaintenanceFence(g_pCPackageInfo, g_pCUser)) {
         HookManager::Log("LicenseInjection: exception inside license maintenance; steady state entered to protect UI");
         g_licenseDone.store(true);
         g_licenseInitialized = true;
         g_licenseChangeRequested.store(false);
     } else if (g_licenseDone.load()) {
+        if (IsCUserMapRebuildArmedRaw(g_pCUser) || !oProcessPendingLicenseUpdates) {
+            if (InvokeRebuildLicenseMapsRaw(g_pCUser)) {
+                HookManager::Log("RebuildLicenseMaps: invoked fallback map rebuild");
+            }
+        }
         g_maintenanceAttempts.store(0);
         g_licenseChangeRequested.store(false);
         g_licenseInitialized = true;
@@ -451,6 +518,78 @@ static void ConsumeLicenseMaintenance() {
         g_licenseChangeRequested.store(true);
         g_licenseInitialized = true;
     }
+}
+
+static void SyncPackageVector(CUtlVector<uint32_t>& vec,
+                              std::unordered_set<uint32_t>& trackedInjected,
+                              const std::vector<uint32_t>& wanted,
+                              const std::unordered_set<uint32_t>& wantedSet,
+                              const char* label,
+                              uint32_t& outRemoved,
+                              uint32_t& outMissing,
+                              uint32_t& outWritten) {
+    for (auto it = trackedInjected.begin(); it != trackedInjected.end(); ) {
+        if (wantedSet.find(*it) == wantedSet.end()) {
+            if (vec.FindAndFastRemove(*it)) {
+                ++outRemoved;
+            }
+            it = trackedInjected.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    const int64_t spareNow = static_cast<int64_t>(vec.m_Memory.m_nAllocationCount) - vec.m_Size;
+    std::unordered_set<uint32_t> present;
+    present.reserve(vec.m_Size);
+    for (uint32_t i = 0; i < vec.m_Size; ++i) present.insert(vec.m_Memory.m_pMemory[i]);
+    uint32_t missingTotal = 0;
+    for (uint32_t id : wanted) {
+        if (present.find(id) == present.end()) ++missingTotal;
+    }
+
+    std::vector<uint32_t> newlyAdded;
+    uint32_t written = 0;
+    if (missingTotal > 0) {
+        written = AppendIdsToVector(vec, wanted, &newlyAdded);
+        if (written < missingTotal && oCUtlMemoryGrow) {
+            const int64_t needGrow = missingTotal - written - (spareNow > 0 ? spareNow : 0);
+            if (needGrow > 0) {
+                const uint32_t oldSize = vec.m_Size;
+                const uint32_t oldAlloc = vec.m_Memory.m_nAllocationCount;
+                if (GrowVectorRaw(&vec, static_cast<int>(needGrow))) {
+                    const uint32_t newAlloc = vec.m_Memory.m_nAllocationCount;
+                    const uint32_t newSize = vec.m_Size;
+                    const bool allocOnly = (newAlloc >= oldSize + needGrow) && (newSize == oldSize);
+                    const bool sizeGrew = (newSize == oldSize + needGrow) && (newAlloc >= newSize);
+                    if (sizeGrew) {
+                        vec.m_Size = oldSize;
+                    }
+                    if (allocOnly || sizeGrew) {
+                        HookManager::Log(std::string("LicenseInjection (") + label + "): grew vector " +
+                                         std::to_string(oldAlloc) + "->" + std::to_string(newAlloc));
+                        written += AppendIdsToVector(vec, wanted, &newlyAdded);
+                    } else {
+                        HookManager::Log(std::string("LicenseInjection (") + label + "): grow postcondition unclear (" +
+                                         std::to_string(oldAlloc) + "/" + std::to_string(newAlloc) +
+                                         ", size " + std::to_string(oldSize) + "->" +
+                                         std::to_string(newSize) + "); keeping capacity-only result");
+                        if (newSize != oldSize && newAlloc >= oldSize) {
+                            vec.m_Size = oldSize;
+                        }
+                    }
+                } else {
+                    HookManager::Log(std::string("LicenseInjection (") + label + "): caught exception growing vector");
+                }
+            }
+        }
+    }
+
+    for (uint32_t id : newlyAdded) {
+        trackedInjected.insert(id);
+    }
+    outMissing += missingTotal;
+    outWritten += written;
 }
 
 static bool MaintenanceBody(void* pCPackageInfo) {
@@ -486,68 +625,11 @@ static bool MaintenanceBody(void* pCPackageInfo) {
     std::unordered_set<uint32_t> wantedSet(appIds.begin(), appIds.end());
 
     uint32_t removed = 0;
-    for (auto it = g_injectedPkg0Apps.begin(); it != g_injectedPkg0Apps.end(); ) {
-        if (wantedSet.find(*it) == wantedSet.end()) {
-            if (pPkg->AppIdVec.FindAndFastRemove(*it)) {
-                ++removed;
-            }
-            it = g_injectedPkg0Apps.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    auto& vec = pPkg->AppIdVec;
-    const int64_t spareNow = static_cast<int64_t>(vec.m_Memory.m_nAllocationCount) - vec.m_Size;
-
-    std::unordered_set<uint32_t> present;
-    present.reserve(vec.m_Size);
-    for (uint32_t i = 0; i < vec.m_Size; ++i) present.insert(vec.m_Memory.m_pMemory[i]);
     uint32_t missingTotal = 0;
-    for (uint32_t id : appIds) {
-        if (present.find(id) == present.end()) ++missingTotal;
-    }
-
-    std::vector<uint32_t> newlyAdded;
     uint32_t written = 0;
-    if (missingTotal > 0) {
-        written = AppendAppIds(pPkg, appIds, &newlyAdded);
-        if (written < missingTotal && oCUtlMemoryGrow) {
-            const int64_t needGrow = missingTotal - written - (spareNow > 0 ? spareNow : 0);
-            if (needGrow > 0) {
-                const uint32_t oldSize = vec.m_Size;
-                const uint32_t oldAlloc = vec.m_Memory.m_nAllocationCount;
-                if (GrowVectorRaw(&pPkg->AppIdVec, static_cast<int>(needGrow))) {
-                    const uint32_t newAlloc = vec.m_Memory.m_nAllocationCount;
-                    const uint32_t newSize = vec.m_Size;
-                    const bool allocOnly = (newAlloc >= oldSize + needGrow) && (newSize == oldSize);
-                    const bool sizeGrew = (newSize == oldSize + needGrow) && (newAlloc >= newSize);
-                    if (sizeGrew) {
-                        vec.m_Size = oldSize;
-                    }
-                    if (allocOnly || sizeGrew) {
-                        HookManager::Log("LicenseInjection: grew vector " +
-                                         std::to_string(oldAlloc) + "->" + std::to_string(newAlloc));
-                        written += AppendAppIds(pPkg, appIds, &newlyAdded);
-                    } else {
-                        HookManager::Log("LicenseInjection: grow postcondition unclear (" +
-                                         std::to_string(oldAlloc) + "/" + std::to_string(newAlloc) +
-                                         ", size " + std::to_string(oldSize) + "->" +
-                                         std::to_string(newSize) + "); keeping capacity-only result");
-                        if (newSize != oldSize && newAlloc >= oldSize) {
-                            vec.m_Size = oldSize;
-                        }
-                    }
-                } else {
-                    HookManager::Log("LicenseInjection: caught exception growing AppId vector");
-                }
-            }
-        }
-    }
 
-    for (uint32_t id : newlyAdded) {
-        g_injectedPkg0Apps.insert(id);
-    }
+    SyncPackageVector(pPkg->AppIdVec, g_injectedPkg0Apps, appIds, wantedSet, "AppIdVec", removed, missingTotal, written);
+    SyncPackageVector(pPkg->DepotIdVec, g_injectedPkg0Depots, appIds, wantedSet, "DepotIdVec", removed, missingTotal, written);
 
     if (missingTotal == 0 && removed == 0) {
         static bool announced = false;
@@ -675,7 +757,11 @@ static bool Hook_CheckAppOwnership(void* pThis, uint32_t appId, AppOwnership* pO
     if (AppManager::Get().IsAppUnlocked(appId) && !AppManager::Get().IsMarkedOwned(appId)) {
         if (pOwn) {
             pOwn->PackageId = kInjectedPackageId;
+            if (pOwn->ExistInPackageNums == 0) pOwn->ExistInPackageNums = 1;
             pOwn->bOwnsLicense = true;
+            pOwn->bLicenseExpired = false;
+            pOwn->bRegionRestricted = false;
+            pOwn->bFromFreeWeekend = false;
             pOwn->ReleaseState = 4; // AppReleaseState_Released
             pOwn->SteamId32 = PatchEngine::GetActiveAccountID();
             pOwn->bIsPermanent = true;
@@ -1212,7 +1298,8 @@ static bool CachedAddressStillMatches(HMODULE hMod, uintptr_t addr, const Patter
 
 // ── resolution bookkeeping ────────────────────────────────────────────
 static void Resolve(const PatternDefinition& pat, uintptr_t base, const char* tag,
-                    const std::unordered_map<std::string, std::vector<std::string>>& otaPatterns) {
+                    const std::unordered_map<std::string, std::vector<std::string>>& otaPatterns,
+                    const std::unordered_map<std::string, MonitorPattern>& monitorPatterns) {
     if (PatchEngine::ResolvedAddress(pat.name)) return;
 
     HMODULE hMod = reinterpret_cast<HMODULE>(base);
@@ -1223,6 +1310,28 @@ static void Resolve(const PatternDefinition& pat, uintptr_t base, const char* ta
         PatchEngine::CacheResolved(pat.name, cachedAddr);
         HookManager::Log(std::string(tag) + ": found " + pat.name + " via RVA Cache at " + Hex(cachedAddr));
         return;
+    }
+
+    // 0.5. DepotBox-Steam-Monitor (exact SHA-256 build TOML: sig + rva)
+    auto monIt = monitorPatterns.find(pat.name);
+    if (monIt != monitorPatterns.end()) {
+        const auto& mp = monIt->second;
+        if (!mp.sig.empty()) {
+            uintptr_t addr = Scanner::ScanModule(hMod, mp.sig);
+            if (addr && (!IsHookedName(pat.name) || Scanner::CountMatches(hMod, mp.sig) == 1)) {
+                PatchEngine::CacheResolved(pat.name, addr);
+                RvaCache::SaveAddress(hMod, pat.name, addr);
+                HookManager::Log(std::string(tag) + ": found " + pat.name + " via Monitor at " + Hex(addr));
+                return;
+            }
+        }
+        if (mp.rva != 0 && RvaCache::IsValidCodeRva(hMod, static_cast<size_t>(mp.rva))) {
+            uintptr_t addr = base + static_cast<uintptr_t>(mp.rva);
+            PatchEngine::CacheResolved(pat.name, addr);
+            RvaCache::SaveAddress(hMod, pat.name, addr);
+            HookManager::Log(std::string(tag) + ": found " + pat.name + " via Monitor RVA at " + Hex(addr));
+            return;
+        }
     }
 
     // 1. Try local patterns first (offline, deterministic, uniqueness-checked)
@@ -1347,13 +1456,17 @@ void PatchEngine::ApplyInMemoryPatches() {
 
         HookManager::Log("Scanning in-memory patterns (steamui=" + Hex(ui) + " steamclient64=" + Hex(client) + ")");
 
-        // Skip synchronous OTA network fetch on startup — RvaCache & local signatures resolve instantly.
+        // Per-build SHA-256 monitor TOML (cached on disk after first fetch)
         std::unordered_map<std::string, std::vector<std::string>> otaPatterns;
+        std::unordered_map<std::string, MonitorPattern> uiMonitor;
+        std::unordered_map<std::string, MonitorPattern> clientMonitor;
+        if (ui) uiMonitor = OtaClient::FetchMonitorPatterns(reinterpret_cast<HMODULE>(ui), "steamui");
+        if (client) clientMonitor = OtaClient::FetchMonitorPatterns(reinterpret_cast<HMODULE>(client), "steamclient");
 
         if (ui) {
             for (const auto& pat : g_SteamUIPatterns) {
                 try {
-                    Resolve(pat, ui, "steamui", otaPatterns);
+                    Resolve(pat, ui, "steamui", otaPatterns, uiMonitor);
                 } catch (...) {
                     HookManager::Log("ApplyInMemoryPatches: exception resolving steamui pattern " + std::string(pat.name));
                 }
@@ -1381,7 +1494,7 @@ void PatchEngine::ApplyInMemoryPatches() {
         if (client) {
             for (const auto& pat : g_SteamClientPatterns) {
                 try {
-                    Resolve(pat, client, "steamclient64", otaPatterns);
+                    Resolve(pat, client, "steamclient64", otaPatterns, clientMonitor);
                 } catch (...) {
                     HookManager::Log("ApplyInMemoryPatches: exception resolving steamclient64 pattern " + std::string(pat.name));
                 }
@@ -1412,45 +1525,60 @@ void PatchEngine::ApplyInMemoryPatches() {
                                         "YldLoadDepotManifest");
             }
             if (auto addr = ResolvedAddress("GetOrAddAppData")) {
-                // OPT-IN ONLY: the current signature is ambiguous (generic prologue),
-                // so an unknown function could be hooked and its return misused as a
-                // CAppInfoCache entry — one of the corruption sources behind the
-                // "Loading user data" crashes. Enable with ICEBREAKER_APPDATA_HOOK=1
-                // only while actively debugging the anchor.
-                wchar_t flag[8] = {};
-                bool enabled = GetEnvironmentVariableW(L"ICEBREAKER_APPDATA_HOOK", flag, 8) > 0 &&
-                               (flag[0] == L'1' || flag[0] == L'y');
-                if (!enabled) {
-                    HookManager::Log("GetOrAddAppData: resolved but hook disabled by default (ambiguous signature; set ICEBREAKER_APPDATA_HOOK=1 to enable)");
-                } else {
-                    HookManager::CreateHook(reinterpret_cast<void*>(addr),
-                                            reinterpret_cast<void*>(&Hook_GetOrAddAppData),
-                                            reinterpret_cast<void**>(&oGetOrAddAppData),
-                                            "GetOrAddAppData");
-                }
+                HookManager::CreateHook(reinterpret_cast<void*>(addr),
+                                        reinterpret_cast<void*>(&Hook_GetOrAddAppData),
+                                        reinterpret_cast<void**>(&oGetOrAddAppData),
+                                        "GetOrAddAppData");
             }
             if (auto addr = ResolvedAddress("BBuildAndAsyncSendFrame")) {
-                // OPT-IN while stabilizing: the PICS access-token patcher re-encodes
-                // live IPC transport packets during login; its frame layout for this
-                // build is not independently verified yet. Enable the token rewrite
-                // with ICEBREAKER_FULL=1 only after a clean safe-mode boot.
-                wchar_t flag[8] = {};
-                bool enabled = GetEnvironmentVariableW(L"ICEBREAKER_FULL", flag, 8) > 0 &&
-                               (flag[0] == L'1' || flag[0] == L'y');
-                if (!enabled) {
-                    HookManager::Log("BBuildAndAsyncSendFrame: resolved but PICS rewrite disabled by default (set ICEBREAKER_FULL=1 to enable)");
-                } else {
-                    HookManager::CreateHook(reinterpret_cast<void*>(addr),
-                                            reinterpret_cast<void*>(&Hook_BBuildAndAsyncSendFrame),
-                                            reinterpret_cast<void**>(&oBBuildAndAsyncSendFrame),
-                                            "BBuildAndAsyncSendFrame");
-                }
+                HookManager::CreateHook(reinterpret_cast<void*>(addr),
+                                        reinterpret_cast<void*>(&Hook_BBuildAndAsyncSendFrame),
+                                        reinterpret_cast<void**>(&oBBuildAndAsyncSendFrame),
+                                        "BBuildAndAsyncSendFrame");
             }
             if (auto addr = ResolvedAddress("MarkLicenseAsChanged")) {
                 oMarkLicenseAsChanged = reinterpret_cast<pfnMarkLicenseAsChanged_t>(addr);
             }
+            HMODULE hModClient = GetModuleHandleW(L"steamclient64.dll");
             if (auto addr = ResolvedAddress("ProcessPendingLicenseUpdates")) {
                 oProcessPendingLicenseUpdates = reinterpret_cast<pfnProcessPendingLicenseUpdates_t>(addr);
+                const uint8_t* code = reinterpret_cast<const uint8_t*>(addr);
+                for (size_t i = 0; i + 26 < 0x500; ++i) {
+                    if (code[i] == 0x41 && code[i + 1] == 0x80 && code[i + 2] == 0xBE &&
+                        code[i + 7] == 0x00 && code[i + 8] == 0x74 &&
+                        code[i + 10] == 0x49 && code[i + 11] == 0x8B && code[i + 12] == 0xCE &&
+                        code[i + 13] == 0x41 && code[i + 14] == 0xC6 && code[i + 15] == 0x86 &&
+                        code[i + 20] == 0x00 && code[i + 21] == 0xE8) {
+                        uint32_t off1 = *reinterpret_cast<const uint32_t*>(code + i + 3);
+                        uint32_t off2 = *reinterpret_cast<const uint32_t*>(code + i + 16);
+                        if (off1 == off2 && off1 < 0x10000) {
+                            g_offNeedMapRebuild = off1;
+                            int32_t rel = *reinterpret_cast<const int32_t*>(code + i + 22);
+                            uintptr_t target = reinterpret_cast<uintptr_t>(code + i + 26) + rel;
+                            if (hModClient && Scanner::IsInModule(hModClient, target)) {
+                                oRebuildLicenseMaps = reinterpret_cast<pfnRebuildLicenseMaps_t>(target);
+                            }
+                            HookManager::Log("ProcessPendingLicenseUpdates: resolved bNeedMapRebuild=" +
+                                             Hex(g_offNeedMapRebuild) + " RebuildLicenseMaps=" + Hex(target));
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!oRebuildLicenseMaps && hModClient) {
+                if (auto addr = Scanner::ScanModule(hModClient, "48 8B C4 48 89 48 08 55 48 8D 68 E8 48 81 EC 10 01 00 00 4C 89 60 D8")) {
+                    oRebuildLicenseMaps = reinterpret_cast<pfnRebuildLicenseMaps_t>(addr);
+                    HookManager::Log("steamclient64: found RebuildLicenseMaps at " + Hex(addr));
+                }
+            }
+            if (uintptr_t depotOwnAddr = ResolvedAddress("BCheckDepotOwnership")
+                    ? ResolvedAddress("BCheckDepotOwnership")
+                    : (hModClient ? Scanner::ScanModule(hModClient, "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 68 45 8B F0 4C 8B E9") : 0)) {
+                CacheResolved("BCheckDepotOwnership", depotOwnAddr);
+                HookManager::CreateHook(reinterpret_cast<void*>(depotOwnAddr),
+                                        reinterpret_cast<void*>(&Hook_BCheckDepotOwnership),
+                                        reinterpret_cast<void**>(&oBCheckDepotOwnership),
+                                        "BCheckDepotOwnership");
             }
             if (auto addr = ResolvedAddress("CUtlMemoryGrow")) {
                 oCUtlMemoryGrow = reinterpret_cast<pfnCUtlMemoryGrow_t>(addr);
