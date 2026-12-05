@@ -5,52 +5,18 @@
 #include <windows.h>
 #include <wininet.h>
 #include <shlwapi.h>
-#include <wincrypt.h>
 #include <sstream>
 #include <fstream>
-#include <iomanip>
 #include "HookManager.h"
 
 #pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "shlwapi.lib")
-#pragma comment(lib, "advapi32.lib")
 
 namespace IceBreaker {
-
-struct MonitorPattern {
-    std::string sig;
-    uint64_t rva = 0;
-};
 
 class OtaClient {
 public:
     static constexpr const char* OTA_URL = "https://raw.githubusercontent.com/NetrunnerGames/OTA/main/icebreaker_patterns.json";
-    static constexpr const char* MONITOR_BASE_URL = "https://raw.githubusercontent.com/DepotBoxNew/DepotBox-Steam-Monitor/main/pattern/";
-
-    /// Fetches per-build patterns + RVAs from DepotBoxNew/DepotBox-Steam-Monitor
-    /// keyed by the loaded module's SHA-256 hash, with local disk caching.
-    static std::unordered_map<std::string, MonitorPattern> FetchMonitorPatterns(HMODULE hMod, const char* moduleSubdir) {
-        if (!hMod || !moduleSubdir) return {};
-        std::string sha = ComputeModuleSha256Hex(hMod);
-        if (sha.empty()) return {};
-
-        std::wstring cachePath = GetMonitorCacheFilePath(moduleSubdir, sha);
-        std::string toml = LoadFromCache(cachePath);
-        if (toml.empty()) {
-            std::string url = std::string(MONITOR_BASE_URL) + moduleSubdir + "/" + sha + ".toml";
-            toml = DownloadJson(url);
-            if (!toml.empty()) {
-                SaveToCache(cachePath, toml);
-                HookManager::Log(std::string("Monitor: fetched ") + moduleSubdir + "/" + sha + ".toml");
-            } else {
-                HookManager::Log(std::string("Monitor: failed to fetch ") + moduleSubdir + "/" + sha + ".toml");
-            }
-        } else {
-            HookManager::Log(std::string("Monitor: loaded cached ") + moduleSubdir + "/" + sha + ".toml");
-        }
-        if (toml.empty()) return {};
-        return ParseMonitorToml(toml);
-    }
 
     /// Attempts to fetch the latest patterns JSON from OTA endpoint.
     /// Falls back to local cached copy if offline.
@@ -244,101 +210,6 @@ private:
         }
 
         return result;
-    }
-
-    static std::wstring GetMonitorCacheFilePath(const char* moduleSubdir, const std::string& sha) {
-        std::string fname = std::string("icebreaker_monitor_") + moduleSubdir + "_" + sha + ".toml";
-        std::wstring wfname(fname.begin(), fname.end());
-        wchar_t steamPath[MAX_PATH] = { 0 };
-        DWORD pathSize = sizeof(steamPath);
-        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath",
-                         RRF_RT_REG_SZ, nullptr, steamPath, &pathSize) == ERROR_SUCCESS) {
-            return std::wstring(steamPath) + L"\\config\\" + wfname;
-        }
-        wchar_t currentDir[MAX_PATH] = { 0 };
-        GetModuleFileNameW(nullptr, currentDir, MAX_PATH);
-        PathRemoveFileSpecW(currentDir);
-        return std::wstring(currentDir) + L"\\" + wfname;
-    }
-
-    static std::string ComputeModuleSha256Hex(HMODULE hMod) {
-        wchar_t modPath[MAX_PATH] = { 0 };
-        if (GetModuleFileNameW(hMod, modPath, MAX_PATH) == 0) return "";
-
-        HANDLE hFile = CreateFileW(modPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hFile == INVALID_HANDLE_VALUE) return "";
-
-        HCRYPTPROV hProv = 0;
-        HCRYPTHASH hHash = 0;
-        std::string hex;
-        if (CryptAcquireContextW(&hProv, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
-            if (CryptCreateHash(hProv, CALG_SHA_256, 0, 0, &hHash)) {
-                BYTE buf[65536];
-                DWORD read = 0;
-                bool ok = true;
-                while (ReadFile(hFile, buf, sizeof(buf), &read, nullptr) && read > 0) {
-                    if (!CryptHashData(hHash, buf, read, 0)) { ok = false; break; }
-                }
-                BYTE hash[32];
-                DWORD hashLen = sizeof(hash);
-                if (ok && CryptGetHashParam(hHash, HP_HASHVAL, hash, &hashLen, 0)) {
-                    std::ostringstream ss;
-                    ss << std::hex << std::setfill('0');
-                    for (DWORD i = 0; i < hashLen; ++i) ss << std::setw(2) << static_cast<unsigned>(hash[i]);
-                    hex = ss.str();
-                }
-                CryptDestroyHash(hHash);
-            }
-            CryptReleaseContext(hProv, 0);
-        }
-        CloseHandle(hFile);
-        return hex;
-    }
-
-    static std::string ExtractTomlString(const std::string& line) {
-        size_t q1 = line.find('"');
-        if (q1 == std::string::npos) return "";
-        size_t q2 = line.find('"', q1 + 1);
-        if (q2 == std::string::npos) return "";
-        return line.substr(q1 + 1, q2 - q1 - 1);
-    }
-
-    static std::unordered_map<std::string, MonitorPattern> ParseMonitorToml(const std::string& toml) {
-        std::unordered_map<std::string, MonitorPattern> out;
-        std::istringstream iss(toml);
-        std::string line;
-        std::string curName;
-        MonitorPattern curEntry;
-
-        auto flush = [&]() {
-            if (!curName.empty() && (!curEntry.sig.empty() || curEntry.rva != 0)) {
-                out[curName] = curEntry;
-            }
-            curName.clear();
-            curEntry = MonitorPattern{};
-        };
-
-        while (std::getline(iss, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty() || line[0] == '#') continue;
-            if (line[0] == '[') {
-                flush();
-                continue;
-            }
-            if (line.rfind("name", 0) == 0) {
-                curName = ExtractTomlString(line);
-            } else if (line.rfind("sig", 0) == 0) {
-                curEntry.sig = ExtractTomlString(line);
-            } else if (line.rfind("rva", 0) == 0) {
-                std::string rvaStr = ExtractTomlString(line);
-                if (!rvaStr.empty()) {
-                    try { curEntry.rva = std::stoull(rvaStr, nullptr, 16); } catch (...) { curEntry.rva = 0; }
-                }
-            }
-        }
-        flush();
-        return out;
     }
 };
 
