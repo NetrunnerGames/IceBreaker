@@ -130,7 +130,7 @@ uint32_t PatchEngine::GetActiveAccountID() {
     return s_cachedAccountId;
 }
 
-// ── Valve internal structures for Package 0 injection ─────────────────────────
+// ── Valve internal structures for Package 0 snapshot ─────────────────────────
 template<typename T>
 struct CUtlMemory {
     T* m_pMemory;
@@ -338,31 +338,6 @@ static bool ValidatePackageInfo(const PackageInfo* pPkg) {
     return true;
 }
 
-// Appends ids to the license vector only when spare capacity allows. Returns the
-// number of ids actually written.
-static uint32_t AppendAppIds(PackageInfo* pPkg, const std::vector<uint32_t>& wanted,
-                             std::vector<uint32_t>* newlyAdded = nullptr) {
-    auto& vec = pPkg->AppIdVec;
-    uint32_t written = 0;
-    for (uint32_t id : wanted) {
-        bool exists = false;
-        for (uint32_t i = 0; i < vec.m_Size; ++i)
-            if (vec.m_Memory.m_pMemory[i] == id) { exists = true; break; }
-        if (exists) continue;
-        if (vec.m_Size >= vec.m_Memory.m_nAllocationCount) {
-            HookManager::Log("LicenseInjection: vector at capacity (" +
-                             std::to_string(vec.m_Size) + "/" +
-                             std::to_string(vec.m_Memory.m_nAllocationCount) +
-                             "), deferring remaining ids");
-            break;
-        }
-        vec.m_Memory.m_pMemory[vec.m_Size++] = id;
-        if (newlyAdded) newlyAdded->push_back(id);
-        ++written;
-    }
-    return written;
-}
-
 constexpr uint32_t kInjectedPackageId = 0;
 constexpr uint64_t kInjectedPkgAccessToken = 10660652434190618804ull;
 
@@ -385,16 +360,7 @@ static bool ProcessPendingRaw(void* pCUser) {
     }
 }
 
-static bool GrowVectorRaw(CUtlVector<uint32_t>* vec, int growBy) {
-    __try {
-        oCUtlMemoryGrow(vec, growBy);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-// ── Dynamic synthetic package cache for Multi-Package architecture (Solution A)
+// ── Dynamic synthetic package cache for Multi-Package + Package 0 snapshots
 struct VirtualPkgEntry {
     PackageInfo info{};
     std::vector<uint32_t> storage;
@@ -403,20 +369,15 @@ struct VirtualPkgEntry {
 };
 static std::mutex g_virtualPkgMutex;
 static std::unordered_map<uint32_t, VirtualPkgEntry> g_virtualPackages;
+static VirtualPkgEntry g_pkg0Virtual;
+static uint32_t g_pkg0LastOrigSize = 0;
 static std::deque<std::vector<uint32_t>> g_retiredPkgStorage;
-static std::unordered_set<uint32_t> g_injectedPkg0Apps;
 
 // ── single-owner license maintenance ─────────────────────────────────
-// ALL package-state mutation happens here, always on the thread that invoked
-// Hook_CheckAppOwnership (Steam's own license/ownership evaluation thread),
-// after the original call has returned. Background threads (IPC RELOAD, file
-// watcher, DataJackUI) only raise the request flag — never touch Valve state.
-//
-// STABILITY RULES learned from crash forensics:
-//  * Serialized & Steam-thread-owned: only Hook_CheckAppOwnership mutates Valve's
-//    package vector, and only when initialized or notified of a change.
-//  * Capacity-only / controlled grow: we write into spare capacity that exists
-//    at that moment (or validated Valve grow), and defer the rest.
+// Never mutates or grows Valve's live PackageInfo::AppIdVec in-place.
+// Instead, Hook_GetPackageInfo serves an immutable merged snapshot for Package 0,
+// and MaintenanceBody only notifies Steam on Steam's own thread when the
+// unlocked app set changes.
 
 // Raw SEH fence without C++ objects (C2712) around the whole maintenance flow.
 static bool MaintenanceFence(void* pCPackageInfo, void* pCUser);
@@ -471,122 +432,27 @@ static bool MaintenanceBody(void* pCPackageInfo) {
         return true;
     }
 
-    static bool injectedOnce = false;
-    if (g_licenseForceReset.exchange(false)) {
-        injectedOnce = false;
-        g_licenseDone.store(false);
-    }
-    if (injectedOnce) {
+    static uint64_t s_lastNotifiedVersion = 0;
+    const uint64_t curVer = g_licenseStateVersion.load(std::memory_order_acquire);
+    if (!g_licenseForceReset.exchange(false) && s_lastNotifiedVersion == curVer) {
         g_licenseDone.store(true);
         return true;
     }
 
-    std::vector<uint32_t> appIds;
-    AppManager::Get().GetUnlockedApps(appIds);
-    std::unordered_set<uint32_t> wantedSet(appIds.begin(), appIds.end());
-
-    uint32_t removed = 0;
-    for (auto it = g_injectedPkg0Apps.begin(); it != g_injectedPkg0Apps.end(); ) {
-        if (wantedSet.find(*it) == wantedSet.end()) {
-            if (pPkg->AppIdVec.FindAndFastRemove(*it)) {
-                ++removed;
-            }
-            it = g_injectedPkg0Apps.erase(it);
+    if (oMarkLicenseAsChanged && g_pCUser && MarkLicenseRaw(g_pCUser, kInjectedPackageId)) {
+        HookManager::Log("MarkLicenseAsChanged: notified package " +
+                         std::to_string(kInjectedPackageId));
+    }
+    if (oProcessPendingLicenseUpdates && g_pCUser) {
+        if (ProcessPendingRaw(g_pCUser)) {
+            HookManager::Log("ProcessPendingLicenseUpdates: invoked");
         } else {
-            ++it;
+            HookManager::Log("ProcessPendingLicenseUpdates: exception swallowed");
         }
     }
 
-    auto& vec = pPkg->AppIdVec;
-    const int64_t spareNow = static_cast<int64_t>(vec.m_Memory.m_nAllocationCount) - vec.m_Size;
-
-    std::unordered_set<uint32_t> present;
-    present.reserve(vec.m_Size);
-    for (uint32_t i = 0; i < vec.m_Size; ++i) present.insert(vec.m_Memory.m_pMemory[i]);
-    uint32_t missingTotal = 0;
-    for (uint32_t id : appIds) {
-        if (present.find(id) == present.end()) ++missingTotal;
-    }
-
-    std::vector<uint32_t> newlyAdded;
-    uint32_t written = 0;
-    if (missingTotal > 0) {
-        written = AppendAppIds(pPkg, appIds, &newlyAdded);
-        if (written < missingTotal && oCUtlMemoryGrow) {
-            const int64_t needGrow = missingTotal - written - (spareNow > 0 ? spareNow : 0);
-            if (needGrow > 0) {
-                const uint32_t oldSize = vec.m_Size;
-                const uint32_t oldAlloc = vec.m_Memory.m_nAllocationCount;
-                if (GrowVectorRaw(&pPkg->AppIdVec, static_cast<int>(needGrow))) {
-                    const uint32_t newAlloc = vec.m_Memory.m_nAllocationCount;
-                    const uint32_t newSize = vec.m_Size;
-                    const bool allocOnly = (newAlloc >= oldSize + needGrow) && (newSize == oldSize);
-                    const bool sizeGrew = (newSize == oldSize + needGrow) && (newAlloc >= newSize);
-                    if (sizeGrew) {
-                        vec.m_Size = oldSize;
-                    }
-                    if (allocOnly || sizeGrew) {
-                        HookManager::Log("LicenseInjection: grew vector " +
-                                         std::to_string(oldAlloc) + "->" + std::to_string(newAlloc));
-                        written += AppendAppIds(pPkg, appIds, &newlyAdded);
-                    } else {
-                        HookManager::Log("LicenseInjection: grow postcondition unclear (" +
-                                         std::to_string(oldAlloc) + "/" + std::to_string(newAlloc) +
-                                         ", size " + std::to_string(oldSize) + "->" +
-                                         std::to_string(newSize) + "); keeping capacity-only result");
-                        if (newSize != oldSize && newAlloc >= oldSize) {
-                            vec.m_Size = oldSize;
-                        }
-                    }
-                } else {
-                    HookManager::Log("LicenseInjection: caught exception growing AppId vector");
-                }
-            }
-        }
-    }
-
-    for (uint32_t id : newlyAdded) {
-        g_injectedPkg0Apps.insert(id);
-    }
-
-    if (missingTotal == 0 && removed == 0) {
-        static bool announced = false;
-        if (!announced && oMarkLicenseAsChanged && g_pCUser && MarkLicenseRaw(g_pCUser, kInjectedPackageId)) {
-            announced = true;
-            if (oProcessPendingLicenseUpdates) ProcessPendingRaw(g_pCUser);
-        }
-        injectedOnce = true;
-        g_licenseDone.store(true);
-        return true;
-    }
-
-    if (removed > 0) {
-        HookManager::Log("LicenseInjection: removed " + std::to_string(removed) +
-                         " locked/deleted ids from package " + std::to_string(kInjectedPackageId));
-    }
-    if (written < missingTotal) {
-        HookManager::Log("LicenseInjection: deferred " + std::to_string(missingTotal - written) +
-                         " ids (capacity only)");
-    } else if (written > 0) {
-        HookManager::Log("LicenseInjection: appended all " + std::to_string(written) +
-                         " requested ids to package " + std::to_string(kInjectedPackageId));
-    }
-    injectedOnce = (written >= missingTotal);
-    g_licenseDone.store(injectedOnce);
-
-    if (written > 0 || removed > 0) {
-        if (oMarkLicenseAsChanged && g_pCUser && MarkLicenseRaw(g_pCUser, kInjectedPackageId)) {
-            HookManager::Log("MarkLicenseAsChanged: updated package " +
-                             std::to_string(kInjectedPackageId));
-        }
-        if (oProcessPendingLicenseUpdates && g_pCUser) {
-            if (ProcessPendingRaw(g_pCUser)) {
-                HookManager::Log("ProcessPendingLicenseUpdates: invoked");
-            } else {
-                HookManager::Log("ProcessPendingLicenseUpdates: exception swallowed");
-            }
-        }
-    }
+    s_lastNotifiedVersion = curVer;
+    g_licenseDone.store(true);
     return true;
 }
 
@@ -699,11 +565,67 @@ static PackageInfo* Hook_GetPackageInfo(void* pThis, uint32_t packageId, uint64_
         HookManager::Log("GetPackageInfo: captured CPackageInfo");
     }
 
-    if (packageId == kInjectedPackageId) {
-        return oGetPackageInfo ? oGetPackageInfo(pThis, packageId, accessToken) : nullptr;
-    }
-
     const uint64_t curVer = g_licenseStateVersion.load(std::memory_order_acquire);
+
+    if (packageId == kInjectedPackageId) {
+        PackageInfo* orig = oGetPackageInfo ? oGetPackageInfo(pThis, packageId, accessToken) : nullptr;
+        if (!orig || !ValidatePackageInfo(orig)) {
+            return orig;
+        }
+
+        std::vector<uint32_t> unlocked;
+        AppManager::Get().GetUnlockedApps(unlocked);
+        if (unlocked.empty()) {
+            return orig;
+        }
+
+        std::lock_guard<std::mutex> lock(g_virtualPkgMutex);
+        if (g_pkg0Virtual.active &&
+            g_pkg0Virtual.version == curVer &&
+            g_pkg0Virtual.info.ChangeNumber == orig->ChangeNumber &&
+            g_pkg0LastOrigSize == orig->AppIdVec.m_Size) {
+            return &g_pkg0Virtual.info;
+        }
+
+        std::vector<uint32_t> merged;
+        merged.reserve(orig->AppIdVec.m_Size + unlocked.size());
+        std::unordered_set<uint32_t> seen;
+        seen.reserve(orig->AppIdVec.m_Size + unlocked.size());
+
+        for (uint32_t i = 0; i < orig->AppIdVec.m_Size; ++i) {
+            uint32_t id = orig->AppIdVec.m_Memory.m_pMemory[i];
+            if (seen.insert(id).second) {
+                merged.push_back(id);
+            }
+        }
+        uint32_t addedUnlocked = 0;
+        for (uint32_t id : unlocked) {
+            if (seen.insert(id).second) {
+                merged.push_back(id);
+                ++addedUnlocked;
+            }
+        }
+
+        if (g_pkg0Virtual.storage != merged) {
+            if (!g_pkg0Virtual.storage.empty()) {
+                g_retiredPkgStorage.push_back(std::move(g_pkg0Virtual.storage));
+            }
+            g_pkg0Virtual.storage = std::move(merged);
+            HookManager::Log("GetPackageInfo: serving package 0 snapshot (" +
+                             std::to_string(g_pkg0Virtual.storage.size()) + " total, +" +
+                             std::to_string(addedUnlocked) + " unlocked; no AppIdVec mutation)");
+        }
+
+        g_pkg0Virtual.info = *orig;
+        g_pkg0Virtual.info.AppIdVec.m_Memory.m_pMemory = g_pkg0Virtual.storage.data();
+        g_pkg0Virtual.info.AppIdVec.m_Memory.m_nAllocationCount = static_cast<uint32_t>(g_pkg0Virtual.storage.size());
+        g_pkg0Virtual.info.AppIdVec.m_Memory.m_nGrowSize = 0;
+        g_pkg0Virtual.info.AppIdVec.m_Size = static_cast<uint32_t>(g_pkg0Virtual.storage.size());
+        g_pkg0Virtual.version = curVer;
+        g_pkg0LastOrigSize = orig->AppIdVec.m_Size;
+        g_pkg0Virtual.active = true;
+        return &g_pkg0Virtual.info;
+    }
 
     // Fast path: check if this packageId is already up-to-date for the current state version
     {

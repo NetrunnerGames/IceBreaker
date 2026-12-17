@@ -57,6 +57,7 @@ inline const std::vector<PatternDefinition> g_SteamClientPatterns = {
         "ProcessPendingLicenseUpdates",
         "steamclient64.dll",
         {
+            "55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 ?? 48 81 EC ?? ?? 00 00 83 B9 ?? ?? 00 00 00 B8",
             "40 53 41 56 41 57 48 83 EC ?? 83 B9 ?? ?? 00 00 00 B8 ?? ?? 00 00",
             "40 53 41 56 41 57 48 83 EC ?? 83 B9 ?? ?? 00 00 00 B8"
         },
