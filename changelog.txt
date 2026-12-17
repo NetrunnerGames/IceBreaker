@@ -1,8 +1,5 @@
-[+] Fixed ProcessPendingLicenseUpdates signature for current Steam builds (old one resolved 2 bytes into the function)
-[+] License changes are applied immediately on hot reload and RETRY_APP, no Steam restart needed
-[+] Unlocked apps and depots are injected into package 0 again, fixes games downloading only redistributables / 0 B
-[+] Cached RVAs are re-checked against the current signatures before use
-[+] Added YldLoadDepotManifest hook: missing workshop and update manifests are fetched into depotcache before Steam loads them
-
-Special Credits:
-Special thanks to KingDeaththa4th (https://github.com/KingDeaththa4th) for their contributions and assistance with these fixes.
+[+] Replaced in-place Package 0 AppIdVec mutation with immutable snapshot
+- Hook_GetPackageInfo now serves a merged read-only snapshot of Package 0 without calling CUtlMemoryGrow
+- Eliminates deferred AppID races and concurrent memory reallocation crashes on Steam startup/install
+[+] Updated ProcessPendingLicenseUpdates signature for latest Steam client build
+- Added new prologue pattern while preserving older Steam build patterns as fallbacks
